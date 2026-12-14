@@ -479,5 +479,5 @@ class TestResourceAggregationIntegration:
         assert float(entry["cpu"]["collectl"]) == pytest.approx(50.00, rel=0.01)
         # Top CPU is averaged across 3 volume passes, so it remains 7.50
         assert float(entry["cpu"]["top"]) == pytest.approx(7.50, rel=0.01)
-        # Top memory is averaged across 3 volume passes, so it remains 0.70
-        assert float(entry["memory"]["top"]) == pytest.approx(0.70, rel=0.01)
+        # Top memory is averaged across 3 volume passes, so it remains 239616.0 KiB (234.0m * 1024)
+        assert float(entry["memory"]["top"]) == pytest.approx(239616.0, rel=0.01)
