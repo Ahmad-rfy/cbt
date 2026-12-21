@@ -3,6 +3,8 @@
 import os
 from logging import Logger, getLogger
 
+import pandas as pd
+
 from post_processing.post_processing_types import TopTimeSeriesDataPoint
 from post_processing.run_results.resources.top_resource import TopResource
 
@@ -105,3 +107,18 @@ class TopResourceOverTime(TopResource):
         result: list[TopTimeSeriesDataPoint] = list(points.values())
         result.sort(key=lambda p: p["timestamp_sec"])
         return result
+
+    @staticmethod
+    def get_timeseries_dataframe(points: list[TopTimeSeriesDataPoint]) -> pd.DataFrame:
+        """
+        Convert a list of TopTimeSeriesDataPoint dicts to a pandas DataFrame.
+
+        Args:
+            points: List of TopTimeSeriesDataPoint dicts
+
+        Returns:
+            DataFrame with columns ['timestamp_sec', 'cpu_percent', 'res_kib']
+        """
+        if not points:
+            return pd.DataFrame(columns=["timestamp_sec", "cpu_percent", "res_kib"])
+        return pd.DataFrame(points)

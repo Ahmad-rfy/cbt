@@ -7,8 +7,10 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+import pandas as pd
 import pytest
 
+from post_processing.post_processing_types import TopTimeSeriesDataPoint
 from post_processing.run_results.resources.top_resource_over_time import TopResourceOverTime
 
 # ---------------------------------------------------------------------------
@@ -62,6 +64,7 @@ _CPU_COUNT = 4
 # two snapshots above (14:32:01 and 14:32:02) are 0.6 s and 1.6 s after the start of the job.
 _JOB_START_MS = 1797517920400
 
+_DATAFRAME_COLUMNS = ["timestamp_sec", "cpu_percent", "res_kib"]
 
 def _make_top_dir(base: Path, files: dict[str, str]) -> None:
     """Create a 'top' subdirectory containing the given {filename: content} files."""
@@ -315,3 +318,62 @@ MiB Mem : 376023.2 total, 333174.8 free,  38078.1 used
         assert timeseries == [
             {"timestamp_sec": 1.6, "cpu_percent": 35.0 / _CPU_COUNT, "res_kib": 200 * 1024}
         ], f"Expected only the valid snapshot, got {timeseries}"
+
+
+# ---------------------------------------------------------------------------
+# DataFrame conversion
+# ---------------------------------------------------------------------------
+
+class TestTopResourceOverTimeDataFrame:
+    """Test conversion of timeseries data to pandas DataFrame.
+
+    get_timeseries_dataframe is a static method, so these tests pass hand-built points directly
+    rather than going through get_timeseries and the top-file parser.
+    """
+
+    def test_get_timeseries_dataframe_contains_given_values(self) -> None:
+        """Each point becomes one row, with the expected columns and exact values."""
+        points: list[TopTimeSeriesDataPoint] = [
+            {"timestamp_sec": 0.6, "cpu_percent": 6.25, "res_kib": 102400.0},
+            {"timestamp_sec": 1.6, "cpu_percent": 8.75, "res_kib": 204800.0},
+        ]
+
+        df = TopResourceOverTime.get_timeseries_dataframe(points)
+
+        assert isinstance(df, pd.DataFrame)
+        assert list(df.columns) == _DATAFRAME_COLUMNS, f"Unexpected columns: {list(df.columns)}"
+        assert len(df) == 2, f"Expected one row per point, got {len(df)}"
+        assert df["timestamp_sec"].tolist() == [0.6, 1.6], f"Unexpected timestamp_sec: {df['timestamp_sec'].tolist()}"
+        assert df["cpu_percent"].tolist() == [6.25, 8.75], f"Unexpected cpu_percent: {df['cpu_percent'].tolist()}"
+        assert df["res_kib"].tolist() == [102400.0, 204800.0], f"Unexpected res_kib: {df['res_kib'].tolist()}"
+
+    def test_get_timeseries_dataframe_single_point(self) -> None:
+        """A single point produces a one-row DataFrame."""
+        points: list[TopTimeSeriesDataPoint] = [{"timestamp_sec": -0.4, "cpu_percent": 1.5, "res_kib": 2048.0}]
+
+        df = TopResourceOverTime.get_timeseries_dataframe(points)
+
+        assert list(df.columns) == _DATAFRAME_COLUMNS, f"Unexpected columns: {list(df.columns)}"
+        assert df.iloc[0].tolist() == [-0.4, 1.5, 2048.0], f"Unexpected row: {df.iloc[0].tolist()}"
+        assert len(df) == 1, f"Expected a single row, got {len(df)}"
+
+    def test_get_timeseries_dataframe_columns_are_float64(self) -> None:
+        """All columns are float64 so downstream plotting can do numeric work on them."""
+        points: list[TopTimeSeriesDataPoint] = [{"timestamp_sec": 0.6, "cpu_percent": 6.25, "res_kib": 102400.0}]
+
+        df = TopResourceOverTime.get_timeseries_dataframe(points)
+
+        assert {column: str(dtype) for column, dtype in df.dtypes.items()} == {
+            "timestamp_sec": "float64",
+            "cpu_percent": "float64",
+            "res_kib": "float64",
+        }, f"Unexpected dtypes: {df.dtypes.to_dict()}"
+
+
+    def test_get_timeseries_dataframe_empty_returns_structured_empty_df(self) -> None:
+        """Empty timeseries returns an empty DataFrame with the correct schema."""
+        df = TopResourceOverTime.get_timeseries_dataframe([])
+
+        assert isinstance(df, pd.DataFrame)
+        assert df.empty, f"Expected an empty DataFrame, got {len(df)} rows"
+        assert list(df.columns) == _DATAFRAME_COLUMNS, f"Unexpected columns: {list(df.columns)}"
