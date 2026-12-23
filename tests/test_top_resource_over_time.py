@@ -60,11 +60,35 @@ MiB Mem : 376023.2 total, 333174.8 free,  38078.1 used
 """
 _CPU_COUNT = 4
 
+# Snapshots crossing midnight: snapshot 1 at 23:59:55, snapshot 2 at 00:00:05.
+# With fio job start at 23:59:50.000 UTC, elapsed times should be 5.0 s and 15.0 s.
+SINGLE_PID_MIDNIGHT_SNAPSHOTS = """\
+top - 23:59:55 up 2 days,  3:10,  0 users,  load average: 6.06, 7.09, 8.13
+Tasks:   1 total,   0 running,   1 sleeping,   0 stopped,   0 zombie
+%Cpu(s): 12.3 us,  4.1 sy,  0.0 ni, 83.2 id,  0.3 wa
+MiB Mem : 376023.2 total, 333174.8 free,  38078.1 used
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+12345 ceph      20   0  1.234g 100m  12.0m S  25.0   0.6   1:23.45 crimson-osd
+
+top - 00:00:05 up 2 days,  3:10,  0 users,  load average: 6.06, 7.09, 8.13
+Tasks:   1 total,   0 running,   1 sleeping,   0 stopped,   0 zombie
+%Cpu(s): 13.1 us,  3.9 sy,  0.0 ni, 82.6 id,  0.4 wa
+MiB Mem : 376023.2 total, 333174.8 free,  38078.1 used
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+12345 ceph      20   0  1.234g 200m  12.0m S  35.0   0.8   1:24.50 crimson-osd
+"""
+
 # job_start as written by fio: epoch milliseconds at 2026-12-17 14:32:00.400 UTC
 # two snapshots above (14:32:01 and 14:32:02) are 0.6 s and 1.6 s after the start of the job.
 _JOB_START_MS = 1797517920400
 
+# job_start as written by fio: epoch milliseconds at 2026-12-17 23:59:50.000 UTC
+_MIDNIGHT_JOB_START_MS = 1797551990000
+
 _DATAFRAME_COLUMNS = ["timestamp_sec", "cpu_percent", "res_kib"]
+
 
 def _make_top_dir(base: Path, files: dict[str, str]) -> None:
     """Create a 'top' subdirectory containing the given {filename: content} files."""
@@ -257,6 +281,34 @@ class TestTopResourceOverTimeMultiFileHandling:
             (35.0 / _CPU_COUNT) * 2,
         ], f"Expected per-snapshot CPU values of [12.5, 17.5], got {cpu_values}"
 
+    def test_multiple_files_aggregate_correctly_across_midnight(self) -> None:
+        """Snapshots from multiple PID files that cross midnight map to identical timestamps and sum."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            file_path = base / "json_output.0"
+            file_path.touch()
+            _make_top_dir(
+                base,
+                {
+                    "12345_osd_top.out": SINGLE_PID_MIDNIGHT_SNAPSHOTS,
+                    "67890_osd_top.out": SINGLE_PID_MIDNIGHT_SNAPSHOTS,
+                },
+            )
+
+            with mock.patch(
+                "post_processing.run_results.resources.top_resource_over_time.os.cpu_count", return_value=_CPU_COUNT
+            ):
+                timeseries = TopResourceOverTime(file_path).get_timeseries(_MIDNIGHT_JOB_START_MS)
+
+        timestamps = [point["timestamp_sec"] for point in timeseries]
+        res_values = [point["res_kib"] for point in timeseries]
+
+        assert timestamps == [5.0, 15.0], f"Expected [5.0, 15.0], got {timestamps}"
+        assert res_values == [
+            (100 * 1024) * 2,
+            (200 * 1024) * 2,
+        ], f"Expected per-snapshot RES values of [204800, 409600], got {res_values}"
+
 
 # ---------------------------------------------------------------------------
 # Timestamp conversion
@@ -279,6 +331,22 @@ class TestTopResourceOverTimeTimestampConversion:
         elapsed = TopResourceOverTime._elapsed_seconds_from_fio_start("14:31:59", _JOB_START_MS)
 
         assert elapsed == -1.4, f"Expected -1.4 s (before the FIO start), got {elapsed}"
+
+    def test_timeseries_spans_midnight_calculates_positive_elapsed_seconds(self) -> None:
+        """Snapshots crossing midnight produce strictly increasing positive elapsed seconds."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            file_path = base / "json_output.0"
+            file_path.touch()
+            _make_top_dir(base, {"12345_osd_top.out": SINGLE_PID_MIDNIGHT_SNAPSHOTS})
+
+            with mock.patch(
+                "post_processing.run_results.resources.top_resource_over_time.os.cpu_count", return_value=_CPU_COUNT
+            ):
+                timeseries = TopResourceOverTime(file_path).get_timeseries(_MIDNIGHT_JOB_START_MS)
+
+        timestamps = [point["timestamp_sec"] for point in timeseries]
+        assert timestamps == [5.0, 15.0], f"Expected timestamps of [5.0, 15.0], got {timestamps}"
 
     def test_elapsed_seconds_empty_timestamp(self) -> None:
         """An empty timestamp, as produced for a 'top -' header with no time, raises ValueError."""
@@ -353,6 +421,7 @@ MiB Mem : 376023.2 total, 333174.8 free,  38078.1 used
 # DataFrame conversion
 # ---------------------------------------------------------------------------
 
+
 class TestTopResourceOverTimeDataFrame:
     """Test conversion of timeseries data to pandas DataFrame.
 
@@ -397,7 +466,6 @@ class TestTopResourceOverTimeDataFrame:
             "cpu_percent": "float64",
             "res_kib": "float64",
         }, f"Unexpected dtypes: {df.dtypes.to_dict()}"
-
 
     def test_get_timeseries_dataframe_empty_returns_structured_empty_df(self) -> None:
         """Empty timeseries returns an empty DataFrame with the correct schema."""
