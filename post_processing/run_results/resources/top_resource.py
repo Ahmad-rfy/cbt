@@ -303,10 +303,16 @@ class TopResource(ResourceResult):
 
         Returns:
             The value in KiB
+
+        Raises:
+            ValueError: If the value is empty, has an unrecognised unit suffix or is not a number
         """
-        if res_val[-1].isdigit():
-            return float(res_val)
-        value = float(res_val[:-1])
-        unit = res_val[-1]
         multipliers = {"m": 1024, "g": 1024**2, "t": 1024**3, "p": 1024**4, "e": 1024**5}
-        return value * multipliers[unit]
+        try:
+            if res_val[-1].isdigit():
+                return float(res_val)
+            value = float(res_val[:-1])
+            unit = res_val[-1]
+            return value * multipliers[unit]
+        except (IndexError, KeyError, ValueError) as e:
+            raise ValueError(f"Invalid RES value '{res_val}'") from e

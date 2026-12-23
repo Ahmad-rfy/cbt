@@ -319,6 +319,35 @@ MiB Mem : 376023.2 total, 333174.8 free,  38078.1 used
             {"timestamp_sec": 1.6, "cpu_percent": 35.0 / _CPU_COUNT, "res_kib": 200 * 1024}
         ], f"Expected only the valid snapshot, got {timeseries}"
 
+    def test_row_with_malformed_res_is_skipped_without_raising(self) -> None:
+        """A row with an unconvertible RES is skipped; the valid row is not."""
+        # Only the first row is valid: CPU 20.0, RES 100m. The second row's RES (12X) cannot be converted.
+        # With cpu_count=4: CPU = 20.0 / 4 = 5.0. RES: 100m = 100 * 1024 = 102400.0 KiB
+        top_output = """\
+top - 14:32:01 up 2 days,  3:10,  0 users,  load average: 6.06, 7.09, 8.13
+Tasks:   2 total,   0 running,   2 sleeping,   0 stopped,   0 zombie
+%Cpu(s): 12.3 us,  4.1 sy,  0.0 ni, 83.2 id,  0.3 wa
+MiB Mem : 376023.2 total, 333174.8 free,  38078.1 used
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 1001 ceph      20   0  1.0g  100m  10m  S  20.0   0.4   0:10.00 reactor-0
+ 1002 ceph      20   0  1.0g  12X   10m  S  40.0   0.2   0:05.00 reactor-1
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            file_path = base / "json_output.0"
+            file_path.touch()
+            _make_top_dir(base, {"12345_osd_top.out": top_output})
+
+            with mock.patch(
+                "post_processing.run_results.resources.top_resource_over_time.os.cpu_count", return_value=_CPU_COUNT
+            ):
+                timeseries = TopResourceOverTime(file_path).get_timeseries(_JOB_START_MS)
+
+        assert timeseries == [
+            {"timestamp_sec": 0.6, "cpu_percent": 20.0 / _CPU_COUNT, "res_kib": 100 * 1024}
+        ], f"Expected only the valid row to contribute, got {timeseries}"
+
 
 # ---------------------------------------------------------------------------
 # DataFrame conversion

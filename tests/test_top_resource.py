@@ -548,6 +548,56 @@ top - 14:32:01 up 1 day
 
 
 # ---------------------------------------------------------------------------
+# Malformed RES values
+# ---------------------------------------------------------------------------
+
+
+class TestTopResourceMalformedRes:
+    """A RES value that cannot be converted must only cost the one row that holds it"""
+
+    @pytest.mark.parametrize(
+        "res_val",
+        [
+            pytest.param("12X", id="unknown_suffix"),
+            pytest.param("1.5k", id="k_suffix"),
+            pytest.param("12K", id="uppercase_suffix"),
+            pytest.param("", id="empty"),
+            pytest.param("N/A", id="not_a_number"),
+        ],
+    )
+    def test_res_to_kib_rejects_unconvertible_value(self, res_val: str) -> None:
+        """Every value that cannot be converted into KiB raises ValueError"""
+        with pytest.raises(ValueError, match="Invalid RES value"):
+            TopResource._res_to_kib(res_val)
+
+    def test_row_with_malformed_res_is_skipped_and_other_rows_kept(self) -> None:
+        """A malformed RES skips only its own row, so the valid row still gives CPU and memory."""
+        # Only the first row is valid: CPU 20.0, RES 100m.
+        # The second row's RES (12X) cannot be converted, so the whole row is skipped.
+        # With cpu_count=4: normalised CPU = 20.0 / 4 = 5.00. Mem: 100m = 100 * 1024 = 102400.00 KiB
+        content = """\
+top - 14:32:01 up 1 day
+Tasks:   2 total
+%Cpu(s):  5.0 us
+MiB Mem : 376023.2 total
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 1001 ceph      20   0  1.0g  100m  10m  S  20.0   0.4   0:10.00 reactor-0
+ 1002 ceph      20   0  1.0g  12X   10m  S  40.0   0.2   0:05.00 reactor-1
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            file_path = base / "json_output.0"
+            file_path.touch()
+            _make_top_dir(base, {"12345_osd_top.out": content})
+
+            with mock.patch("post_processing.run_results.resources.top_resource.os.cpu_count", return_value=_CPU_COUNT):
+                resource = TopResource(file_path)
+                assert resource.cpu == "5.00", f"Expected CPU of the valid row only, got {resource.cpu}"
+                assert resource.memory == "102400.00", f"Expected memory of the valid row only, got {resource.memory}"
+
+
+# ---------------------------------------------------------------------------
 # Snapshot timestamps
 # ---------------------------------------------------------------------------
 
