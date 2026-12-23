@@ -23,6 +23,7 @@ from post_processing.post_processing_types import (
     TimeSeriesFormatType,
 )
 from post_processing.run_results.benchmark_result import BenchmarkResult
+from post_processing.run_results.resources.top_resource_over_time import TopResourceOverTime
 
 log: Logger = getLogger("cbt.formatter")
 
@@ -276,7 +277,7 @@ class FIO(BenchmarkResult):
             )
             return default_value
 
-    # TODO: move to a generic method on BenchmarkResult that every I/O exerciser implements
+    # In the future this will move to a generic method on BenchmarkResult that every I/O exerciser implements
     def _get_job_start_ms(self) -> int:
         """
         Get the start time of the run from the per-job 'job_start' field of the fio output.
@@ -466,6 +467,45 @@ class FIO(BenchmarkResult):
 
         return p50_dataframe, p95_dataframe, p99_dataframe
 
+    def _align_top_resource(self, aligner: TimestampAligner) -> Optional[pd.DataFrame]:
+        """
+        Align top memory metrics (res_kib) to common time windows.
+
+        Locates the top/ directory alongside the benchmark output, parses snapshots
+        relative to FIO's job_start timestamp, and buckets res_kib using the aligner.
+
+        Args:
+            aligner: TimestampAligner instance
+
+        Returns:
+            DataFrame with columns [timestamp_sec, res_kib, num_samples] or None
+            if top/ is missing, empty, or unparseable.
+        """
+        top_dir = self._resource_file_path.parent / "top"
+        if not top_dir.is_dir() or not any(top_dir.iterdir()):
+            log.debug("No top resource directory found for %s", self._resource_file_path)
+            return None
+
+        try:
+            job_start_ms = self._get_job_start_ms()
+            top_resource = TopResourceOverTime(self._resource_file_path)
+            top_points = top_resource.get_timeseries(job_start_ms=job_start_ms)
+            if not top_points:
+                log.debug("No top data points parsed for %s", self._resource_file_path)
+                return None
+
+            top_df = TopResourceOverTime.get_timeseries_dataframe(top_points)
+            if top_df.empty:
+                return None
+
+            aligned_res = aligner.align_and_aggregate([top_df], "res_kib", "mean")
+            log.debug("Aligned top memory data to %d time windows", len(aligned_res))
+            return aligned_res
+
+        except (FileNotFoundError, ValueError, OSError) as e:
+            log.warning("Failed to align top resource for %s: %s", self._resource_file_path, e)
+            return None
+
     def get_timeseries_data(self) -> Optional[TimeSeriesFormatType]:
         """
         Parse FIO time-series logs and return formatted data.
@@ -503,6 +543,9 @@ class FIO(BenchmarkResult):
             # Calculate percentiles
             p50_dataframe, p95_dataframe, p99_dataframe = self._calculate_latency_percentiles(parsed_data, aligner)
 
+            # Align top memory (res_kib) with the same aligner, so it lands on the same time windows as the FIO metrics
+            aligned_res = self._align_top_resource(aligner)
+
             # Get iodepth value (prefers total_iodepth if it exists)
             iodepth_value = self._get_iodepth(self.iodepth)
 
@@ -521,6 +564,7 @@ class FIO(BenchmarkResult):
                 p50_latency_df=p50_dataframe,
                 p95_latency_df=p95_dataframe,
                 p99_latency_df=p99_dataframe,
+                res_df=aligned_res,
                 num_volumes=1,
                 log_avg_msec=log_avg_msec,
             )

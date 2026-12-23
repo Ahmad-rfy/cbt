@@ -129,6 +129,8 @@ class RBDFIO(RunResult):
         - Throughput metrics (IOPS, bandwidth) are summed across volumes
         - Latency metrics are weighted-averaged by IOPS (more accurate than simple average)
         - Maximum latency uses the maximum value across volumes
+        - Memory (res_kib) is averaged across volumes, as they all read the same top data. Blank readings
+          are ignored. The average is weighted by metadata num_volumes
         """
         operation, blocksize, iodepth, _ = test_config
         key = f"{operation}_{blocksize}_{iodepth}"
@@ -139,6 +141,10 @@ class RBDFIO(RunResult):
         existing_points = {point["timestamp_sec"]: point for point in existing_timeseries["timeseries"]}
         new_points = {point["timestamp_sec"]: point for point in new_timeseries["timeseries"]}
         all_timestamps = sorted(set(existing_points) | set(new_points))
+
+        # Weights for averaging res_kib: number of volumes already merged,  number of volumes in the new series
+        existing_volumes = int(existing_timeseries["metadata"]["num_volumes"])
+        new_volumes = int(new_timeseries["metadata"]["num_volumes"])
 
         combined_timeseries: list[TimeSeriesDataPoint] = []
         throughput_metrics: list[Literal["iops", "bandwidth_bytes"]] = ["iops", "bandwidth_bytes"]
@@ -163,6 +169,7 @@ class RBDFIO(RunResult):
                 "p95_latency_ms": 0.0,
                 "p99_latency_ms": 0.0,
                 "num_samples": 0,
+                "res_kib": None,
             }
 
             existing_metric_values = cast(dict[str, float], existing_point) if existing_point else {}
@@ -199,6 +206,17 @@ class RBDFIO(RunResult):
                 float(existing_metric_values.get("max_latency_ms", 0.0)),
                 float(new_metric_values.get("max_latency_ms", 0.0)),
             )
+
+            # Memory from top is shared by all volumes, so it is averaged rather than summed. A blank (None) reading
+            # is ignored, and stays None only if no volume has a reading at this timestamp
+            existing_res = existing_point.get("res_kib") if existing_point else None
+            new_res = new_point.get("res_kib") if new_point else None
+            if existing_res is not None and new_res is not None:
+                combined_point["res_kib"] = (existing_res * existing_volumes + new_res * new_volumes) / (
+                    existing_volumes + new_volumes
+                )
+            else:
+                combined_point["res_kib"] = existing_res if existing_res is not None else new_res
 
             combined_point["num_samples"] = int(existing_point.get("num_samples", 0) if existing_point else 0) + int(
                 new_point.get("num_samples", 0) if new_point else 0

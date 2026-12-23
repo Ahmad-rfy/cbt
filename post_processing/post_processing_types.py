@@ -120,6 +120,7 @@ class TimeSeriesDataPoint(TypedDict):
     p95_latency_ms: float
     p99_latency_ms: float
     num_samples: int
+    res_kib: Optional[float]
 
 
 class TimeSeriesMetadata(TypedDict):

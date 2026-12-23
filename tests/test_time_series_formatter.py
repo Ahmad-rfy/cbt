@@ -384,5 +384,227 @@ class TestFIOTimeSeriesParser(unittest.TestCase):
         self.assertAlmostEqual(result["timeseries"][1]["iops"], 1100.0, places=1)
         self.assertAlmostEqual(result["timeseries"][2]["iops"], 1050.0, places=1)
 
+    def test_process_includes_res_kib_from_res_df(self) -> None:
+        """Top data passed as res_df comes out as res_kib on the timestamps top sampled, None elsewhere"""
+        formatter = FIOTimeSeriesParser(
+            archive_directory="/tmp/test",
+            benchmark="fio",
+            operation="randread",
+            blocksize="4k",
+            numjobs="1",
+            iops_df=pd.DataFrame({"timestamp_sec": [1.0, 2.0, 3.0, 4.0], "iops": [1000.0, 1100.0, 1200.0, 1300.0]}),
+            # top samples less often than FIO, and has the extra num_samples column the aligner produces
+            res_df=pd.DataFrame({"timestamp_sec": [1.0, 4.0], "res_kib": [5000.0, 6000.0], "num_samples": [1, 1]}),
+        )
+
+        formatter.process()
+        result = formatter.get_formatted_output()
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(
+            [point["res_kib"] for point in result["timeseries"]],
+            [5000.0, None, None, 6000.0],
+            "res_kib should be set where top sampled and None everywhere else",
+        )
+
+
+class TestMergeDataframesResMetric(unittest.TestCase):
+    """Test how _merge_dataframes adds the sparse res_kib metric (from the top command) to the FIO metrics"""
+
+    def setUp(self) -> None:
+        """Set up test fixtures"""
+        self.formatter = FIOTimeSeriesParser(
+            archive_directory="/tmp/test", benchmark="fio", operation="randread", blocksize="4k", numjobs="1"
+        )
+
+    def test_res_kib_added_aligned_on_timestamp(self) -> None:
+        """res_kib is added as a column aligned on its own timestamps, and every FIO row is kept"""
+        iops_df = pd.DataFrame({"timestamp_sec": [1.0, 2.0, 3.0, 4.0], "iops": [1000.0, 1100.0, 1200.0, 1300.0]})
+        # top samples less often than FIO, and has the extra num_samples column the aligner produces
+        res_df = pd.DataFrame({"timestamp_sec": [1.0, 4.0], "res_kib": [5000.0, 6000.0], "num_samples": [1, 1]})
+
+        dataframes = {
+            "iops": iops_df,
+            "bandwidth": None,
+            "mean_latency": None,
+            "max_latency": None,
+            "p50_latency": None,
+            "p95_latency": None,
+            "p99_latency": None,
+            "res": res_df,
+        }
+
+        merged = self.formatter._merge_dataframes(dataframes)
+
+        assert merged is not None
+        self.assertIn("res_kib", merged.columns, "res_kib column was not added to the merged DataFrame")
+        self.assertEqual(
+            merged["timestamp_sec"].tolist(),
+            [1.0, 2.0, 3.0, 4.0],
+            "Every FIO timestamp should be kept, not only the ones with a resource sample",
+        )
+        self.assertEqual(merged["iops"].tolist(), [1000.0, 1100.0, 1200.0, 1300.0], "iops values were changed")
+        self.assertEqual(merged["res_kib"].tolist()[0], 5000.0, "res_kib at timestamp 1.0 is wrong")
+        self.assertEqual(merged["res_kib"].tolist()[3], 6000.0, "res_kib at timestamp 4.0 is wrong")
+
+    def test_res_only_timestamps_are_dropped(self) -> None:
+        """A resource sample with no FIO throughput at its timestamp (e.g. taken before the job) is dropped"""
+        iops_df = pd.DataFrame({"timestamp_sec": [1.0, 2.0, 3.0], "iops": [1000.0, 1100.0, 1200.0]})
+        # -2.0 is a resource sample taken before the FIO job started
+        res_df = pd.DataFrame({"timestamp_sec": [-2.0, 1.0], "res_kib": [4000.0, 5000.0]})
+
+        dataframes = {
+            "iops": iops_df,
+            "bandwidth": None,
+            "mean_latency": None,
+            "max_latency": None,
+            "p50_latency": None,
+            "p95_latency": None,
+            "p99_latency": None,
+            "res": res_df,
+        }
+
+        merged = self.formatter._merge_dataframes(dataframes)
+
+        assert merged is not None
+        self.assertEqual(
+            merged["timestamp_sec"].tolist(),
+            [1.0, 2.0, 3.0],
+            "The resource-only timestamp -2.0 should have been dropped",
+        )
+        self.assertEqual(merged["res_kib"].tolist()[0], 5000.0, "res_kib at timestamp 1.0 is wrong after the drop")
+
+    def test_no_res_dataframe_adds_no_res_column(self) -> None:
+        """Without resource data no res_kib column is invented"""
+        iops_df = pd.DataFrame({"timestamp_sec": [1.0, 2.0], "iops": [1000.0, 1100.0]})
+
+        dataframes = {
+            "iops": iops_df,
+            "bandwidth": None,
+            "mean_latency": None,
+            "max_latency": None,
+            "p50_latency": None,
+            "p95_latency": None,
+            "p99_latency": None,
+            "res": None,
+        }
+
+        merged = self.formatter._merge_dataframes(dataframes)
+
+        assert merged is not None
+        self.assertNotIn("res_kib", merged.columns, "res_kib column should not exist when there is no resource data")
+
+    def test_res_kib_gaps_stay_nan(self) -> None:
+        """Timestamps with no resource sample have no res_kib value, rather than a fake 0.0"""
+        iops_df = pd.DataFrame(
+            {"timestamp_sec": [1.0, 2.0, 3.0, 4.0, 5.0], "iops": [1000.0, 1100.0, 1200.0, 1300.0, 1400.0]}
+        )
+        # A single resource sample in the middle, so gaps sit on both sides of it
+        res_df = pd.DataFrame({"timestamp_sec": [3.0], "res_kib": [5000.0]})
+
+        dataframes = {
+            "iops": iops_df,
+            "bandwidth": None,
+            "mean_latency": None,
+            "max_latency": None,
+            "p50_latency": None,
+            "p95_latency": None,
+            "p99_latency": None,
+            "res": res_df,
+        }
+
+        merged = self.formatter._merge_dataframes(dataframes)
+
+        assert merged is not None
+        self.assertEqual(
+            merged["res_kib"].isna().tolist(),
+            [True, True, False, True, True],
+            f"res_kib gaps were filled instead of left empty: {merged['res_kib'].tolist()}",
+        )
+
+    def test_other_metrics_are_still_zero_filled(self) -> None:
+        """Leaving res_kib gaps empty does not stop the other metrics being zero-filled"""
+        iops_df = pd.DataFrame({"timestamp_sec": [1.0, 2.0, 3.0], "iops": [1000.0, 1100.0, 1200.0]})
+        # Bandwidth has no sample at 2.0
+        bandwidth_df = pd.DataFrame({"timestamp_sec": [1.0, 3.0], "bandwidth_bytes": [4096.0, 8192.0]})
+        res_df = pd.DataFrame({"timestamp_sec": [1.0], "res_kib": [5000.0]})
+
+        dataframes = {
+            "iops": iops_df,
+            "bandwidth": bandwidth_df,
+            "mean_latency": None,
+            "max_latency": None,
+            "p50_latency": None,
+            "p95_latency": None,
+            "p99_latency": None,
+            "res": res_df,
+        }
+
+        merged = self.formatter._merge_dataframes(dataframes)
+
+        assert merged is not None
+        self.assertEqual(
+            merged["bandwidth_bytes"].tolist(),
+            [4096.0, 0.0, 8192.0],
+            "The missing bandwidth value should still be filled with 0.0",
+        )
+        self.assertEqual(
+            merged["res_kib"].isna().tolist(),
+            [False, True, True],
+            "res_kib gaps should stay empty in the same frame where bandwidth is zero-filled",
+        )
+
+
+class TestCreateTimeseriesPointsResKib(unittest.TestCase):
+    """_create_timeseries_points puts the res_kib column of a merged DataFrame into each point correctly"""
+
+    def setUp(self) -> None:
+        """Set up test fixtures"""
+        self.formatter = FIOTimeSeriesParser(
+            archive_directory="/tmp/test", benchmark="fio", operation="randread", blocksize="4k", numjobs="1"
+        )
+
+    def test_res_kib_value_copied_to_point(self) -> None:
+        """A res_kib value in the DataFrame is copied into its point as a float"""
+        merged = pd.DataFrame({"timestamp_sec": [1.0], "iops": [1000.0], "res_kib": [5000.0]})
+
+        points = self.formatter._create_timeseries_points(merged)
+
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0]["res_kib"], 5000.0, "res_kib was not copied into the point")
+        self.assertIsInstance(points[0]["res_kib"], float)
+
+    def test_res_kib_nan_becomes_none(self) -> None:
+        """Gaps (NaN) in res_kib become None, so NaN never reaches the intermediate JSON"""
+        # A value followed by a gap, a value, and a trailing gap
+        merged = pd.DataFrame(
+            {
+                "timestamp_sec": [1.0, 2.0, 3.0, 4.0],
+                "iops": [1000.0, 1100.0, 1200.0, 1300.0],
+                "res_kib": [5000.0, float("nan"), 6000.0, float("nan")],
+            }
+        )
+
+        points = self.formatter._create_timeseries_points(merged)
+
+        # Comparing to None is deliberate: NaN == None is False, so an unconverted NaN fails this
+        self.assertEqual(
+            [point["res_kib"] for point in points],
+            [5000.0, None, 6000.0, None],
+            "NaN gaps in res_kib should have been converted to None",
+        )
+
+    def test_no_res_column_gives_none(self) -> None:
+        """Without a res_kib column every point still has the key, set to None"""
+        merged = pd.DataFrame({"timestamp_sec": [1.0, 2.0], "iops": [1000.0, 1100.0]})
+
+        points = self.formatter._create_timeseries_points(merged)
+
+        self.assertEqual(len(points), 2)
+        for point in points:
+            self.assertIn("res_kib", point, "res_kib key is missing from the point")
+            self.assertIsNone(point["res_kib"], "res_kib should be None when there is no top data")
+
 
 # Made with Bob

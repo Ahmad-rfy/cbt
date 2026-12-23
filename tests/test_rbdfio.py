@@ -5,6 +5,7 @@ Unit tests for the RBDFIO class
 # pyright: strict, reportPrivateUsage=false
 # pylint: disable=protected-access
 
+import copy
 import json
 import shutil
 import tempfile
@@ -470,6 +471,237 @@ class TestRBDFIO(unittest.TestCase):
         self.assertEqual(
             len(rbdfio._timeseries_data), 0, "Timeseries data should be empty after memory-efficient write"
         )
+
+    @patch("post_processing.run_results.benchmarks.fio.FIO.get_timeseries_data")
+    def test_timeseries_res_kib_not_summed_across_volumes(self, mock_get_timeseries_data: Any) -> None:
+        """Every volume reads the same top/ directory, so memory must not be multiplied by the volume count"""
+        point: dict[str, Any] = {
+            "timestamp_sec": 1.0,
+            "iops": 100.0,
+            "bandwidth_bytes": 4096.0,
+            "mean_latency_ms": 2.0,
+            "max_latency_ms": 3.0,
+            "p50_latency_ms": 1.5,
+            "p95_latency_ms": 2.5,
+            "p99_latency_ms": 2.8,
+            "num_samples": 1,
+            "res_kib": 1000.0,
+        }
+        volume: dict[str, Any] = {
+            "benchmark": "fio",
+            "operation": "randread",
+            "blocksize": "4096",
+            "numjobs": "1",
+            "iodepth": "32",
+            "metadata": {
+                "start_time_epoch": 1.0,
+                "end_time_epoch": 2.0,
+                "duration_seconds": 1.0,
+                "num_volumes": 1,
+                "sampling_interval_ms": 1000,
+                "log_avg_msec": 1000,
+            },
+            "timeseries": [point],
+            "maximum_iops": "100",
+            "maximum_bandwidth": "4096",
+            "latency_at_max_iops": "2.0",
+            "latency_at_max_bandwidth": "2.0",
+            "timestamp_at_max_iops": "1.0",
+            "timestamp_at_max_bandwidth": "1.0",
+            "maximum_latency": "3.0",
+            "timestamp_at_max_latency": "1.0",
+            "maximum_cpu_usage": "0.0",
+            "maximum_memory_usage": "0.0",
+        }
+        mock_get_timeseries_data.side_effect = [copy.deepcopy(volume) for _ in range(3)]
+
+        RBDFIO(self.test_path, "json_output", include_timeseries=True).process()
+
+        ts_files = list((self.test_path / "visualisation").glob("*_timeseries.json"))
+        self.assertEqual(len(ts_files), 1)
+        with open(ts_files[0], encoding="utf-8") as f:
+            merged_points = json.load(f)["timeseries"]
+
+        self.assertEqual(merged_points[0]["res_kib"], 1000.0)
+
+    @patch("post_processing.run_results.benchmarks.fio.FIO.get_timeseries_data")
+    def test_timeseries_res_kib_sparse_values_are_combined(self, mock_get_timeseries_data: Any) -> None:
+        """A timestamp keeps its res_kib if any volume has a sample there"""
+        point: dict[str, Any] = {
+            "iops": 100.0,
+            "bandwidth_bytes": 4096.0,
+            "mean_latency_ms": 2.0,
+            "max_latency_ms": 3.0,
+            "p50_latency_ms": 1.5,
+            "p95_latency_ms": 2.5,
+            "p99_latency_ms": 2.8,
+            "num_samples": 1,
+        }
+        volume: dict[str, Any] = {
+            "benchmark": "fio",
+            "operation": "randread",
+            "blocksize": "4096",
+            "numjobs": "1",
+            "iodepth": "32",
+            "metadata": {
+                "start_time_epoch": 1.0,
+                "end_time_epoch": 2.0,
+                "duration_seconds": 1.0,
+                "num_volumes": 1,
+                "sampling_interval_ms": 1000,
+                "log_avg_msec": 1000,
+            },
+            "maximum_iops": "100",
+            "maximum_bandwidth": "4096",
+            "latency_at_max_iops": "2.0",
+            "latency_at_max_bandwidth": "2.0",
+            "timestamp_at_max_iops": "1.0",
+            "timestamp_at_max_bandwidth": "1.0",
+            "maximum_latency": "3.0",
+            "timestamp_at_max_latency": "1.0",
+            "maximum_cpu_usage": "0.0",
+            "maximum_memory_usage": "0.0",
+        }
+        mock_get_timeseries_data.side_effect = [
+            {
+                **volume,
+                "timeseries": [
+                    {**point, "timestamp_sec": 1.0, "res_kib": None},
+                    {**point, "timestamp_sec": 2.0, "res_kib": 500.0},
+                ],
+            },
+            {
+                **volume,
+                "timeseries": [
+                    {**point, "timestamp_sec": 1.0, "res_kib": 800.0},
+                    {**point, "timestamp_sec": 2.0, "res_kib": None},
+                ],
+            },
+            {
+                **volume,
+                "timeseries": [
+                    {**point, "timestamp_sec": 1.0, "res_kib": None},
+                    {**point, "timestamp_sec": 2.0, "res_kib": None},
+                ],
+            },
+        ]
+
+        RBDFIO(self.test_path, "json_output", include_timeseries=True).process()
+
+        ts_files = list((self.test_path / "visualisation").glob("*_timeseries.json"))
+        self.assertEqual(len(ts_files), 1)
+        with open(ts_files[0], encoding="utf-8") as f:
+            merged_points = json.load(f)["timeseries"]
+
+        self.assertEqual([p["timestamp_sec"] for p in merged_points], [1.0, 2.0])
+        self.assertEqual([p["res_kib"] for p in merged_points], [800.0, 500.0])
+
+    @patch("post_processing.run_results.benchmarks.fio.FIO.get_timeseries_data")
+    def test_timeseries_res_kib_stays_none_when_no_sample_exists(self, mock_get_timeseries_data: Any) -> None:
+        """No top data for any volume gives None, not 0.0, so the plot shows a gap rather than a false zero"""
+        point: dict[str, Any] = {
+            "timestamp_sec": 1.0,
+            "iops": 100.0,
+            "bandwidth_bytes": 4096.0,
+            "mean_latency_ms": 2.0,
+            "max_latency_ms": 3.0,
+            "p50_latency_ms": 1.5,
+            "p95_latency_ms": 2.5,
+            "p99_latency_ms": 2.8,
+            "num_samples": 1,
+            "res_kib": None,
+        }
+        volume: dict[str, Any] = {
+            "benchmark": "fio",
+            "operation": "randread",
+            "blocksize": "4096",
+            "numjobs": "1",
+            "iodepth": "32",
+            "metadata": {
+                "start_time_epoch": 1.0,
+                "end_time_epoch": 2.0,
+                "duration_seconds": 1.0,
+                "num_volumes": 1,
+                "sampling_interval_ms": 1000,
+                "log_avg_msec": 1000,
+            },
+            "timeseries": [point],
+            "maximum_iops": "100",
+            "maximum_bandwidth": "4096",
+            "latency_at_max_iops": "2.0",
+            "latency_at_max_bandwidth": "2.0",
+            "timestamp_at_max_iops": "1.0",
+            "timestamp_at_max_bandwidth": "1.0",
+            "maximum_latency": "3.0",
+            "timestamp_at_max_latency": "1.0",
+            "maximum_cpu_usage": "0.0",
+            "maximum_memory_usage": "0.0",
+        }
+        mock_get_timeseries_data.side_effect = [copy.deepcopy(volume) for _ in range(3)]
+
+        RBDFIO(self.test_path, "json_output", include_timeseries=True).process()
+
+        ts_files = list((self.test_path / "visualisation").glob("*_timeseries.json"))
+        self.assertEqual(len(ts_files), 1)
+        with open(ts_files[0], encoding="utf-8") as f:
+            merged_points = json.load(f)["timeseries"]
+
+        self.assertIsNone(merged_points[0]["res_kib"])
+
+    @patch("post_processing.run_results.benchmarks.fio.FIO.get_timeseries_data")
+    def test_timeseries_res_kib_is_averaged_across_all_volumes(self, mock_get_timeseries_data: Any) -> None:
+        """Readings at the same timestamp give their mean"""
+        point: dict[str, Any] = {
+            "timestamp_sec": 1.0,
+            "iops": 100.0,
+            "bandwidth_bytes": 4096.0,
+            "mean_latency_ms": 2.0,
+            "max_latency_ms": 3.0,
+            "p50_latency_ms": 1.5,
+            "p95_latency_ms": 2.5,
+            "p99_latency_ms": 2.8,
+            "num_samples": 1,
+        }
+        volume: dict[str, Any] = {
+            "benchmark": "fio",
+            "operation": "randread",
+            "blocksize": "4096",
+            "numjobs": "1",
+            "iodepth": "32",
+            "metadata": {
+                "start_time_epoch": 1.0,
+                "end_time_epoch": 2.0,
+                "duration_seconds": 1.0,
+                "num_volumes": 1,
+                "sampling_interval_ms": 1000,
+                "log_avg_msec": 1000,
+            },
+            "maximum_iops": "100",
+            "maximum_bandwidth": "4096",
+            "latency_at_max_iops": "2.0",
+            "latency_at_max_bandwidth": "2.0",
+            "timestamp_at_max_iops": "1.0",
+            "timestamp_at_max_bandwidth": "1.0",
+            "maximum_latency": "3.0",
+            "timestamp_at_max_latency": "1.0",
+            "maximum_cpu_usage": "0.0",
+            "maximum_memory_usage": "0.0",
+        }
+        mock_get_timeseries_data.side_effect = [
+            {**volume, "timeseries": [{**point, "res_kib": 800.0}]},
+            {**volume, "timeseries": [{**point, "res_kib": 1000.0}]},
+            {**volume, "timeseries": [{**point, "res_kib": 1200.0}]},
+        ]
+
+        RBDFIO(self.test_path, "json_output", include_timeseries=True).process()
+
+        ts_files = list((self.test_path / "visualisation").glob("*_timeseries.json"))
+        self.assertEqual(len(ts_files), 1)
+        with open(ts_files[0], encoding="utf-8") as f:
+            merged_points = json.load(f)["timeseries"]
+
+        # Mean of 800, 1000 and 1200 is 1000. Averaging pair by pair would give 1050 instead
+        self.assertAlmostEqual(merged_points[0]["res_kib"], 1000.0)
 
     def test_get_results_without_processing(self) -> None:
         """Test getting results automatically processes if not done"""

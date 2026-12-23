@@ -20,6 +20,9 @@ from post_processing.post_processing_types import (
 
 log: Logger = getLogger("cbt.parser")
 
+# Metrics sampled less often than FIO. Timestamps with no sample must stay empty (None) rather than being zero-filled.
+_SPARSE_METRIC_COLUMNS: frozenset[str] = frozenset({"res_kib"})
+
 
 class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
     """
@@ -48,6 +51,7 @@ class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
         p99_latency_df: Optional[pd.DataFrame] = None,
         num_volumes: int = 1,
         log_avg_msec: int = 1000,
+        res_df: Optional[pd.DataFrame] = None,
     ) -> None:
         """
         Initialize the parser with all required data.
@@ -68,6 +72,7 @@ class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
             p99_latency_df: DataFrame with columns [timestamp_sec, latency_ms]
             num_volumes: Number of volumes in the test
             log_avg_msec: FIO log averaging interval in milliseconds
+            res_df: DataFrame with columns [timestamp_sec, res_kib]. Sparse, as top samples less often than FIO
         """
         self._directory = archive_directory
         self._benchmark = benchmark
@@ -86,6 +91,7 @@ class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
             "p50_latency": p50_latency_df,
             "p95_latency": p95_latency_df,
             "p99_latency": p99_latency_df,
+            "res": res_df,
         }
         self._num_volumes = num_volumes
         self._log_avg_msec = log_avg_msec
@@ -125,7 +131,7 @@ class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
 
         Args:
             dataframes: Dictionary with keys: 'iops', 'bandwidth', 'mean_latency',
-                       'max_latency', 'p50_latency', 'p95_latency', 'p99_latency'.
+                       'max_latency', 'p50_latency', 'p95_latency', 'p99_latency', 'res'.
                        Each value is an optional DataFrame with appropriate columns.
             num_volumes: Number of volumes in the test
             log_avg_msec: FIO log averaging interval in milliseconds
@@ -193,7 +199,7 @@ class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
 
         Args:
             dataframes: Dictionary with keys: 'iops', 'bandwidth', 'mean_latency',
-                       'max_latency', 'p50_latency', 'p95_latency', 'p99_latency'
+                       'max_latency', 'p50_latency', 'p95_latency', 'p99_latency', 'res'
 
         Returns:
             Merged DataFrame with all metrics, or None if no data
@@ -212,6 +218,7 @@ class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
             ("p50_latency", "latency_ms", "p50_latency_ms"),
             ("p95_latency", "latency_ms", "p95_latency_ms"),
             ("p99_latency", "latency_ms", "p99_latency_ms"),
+            ("res", "res_kib", "res_kib"),  # top samples less often than FIO so this field is sparser
         ]
 
         # Collect valid DataFrames with column validation
@@ -310,8 +317,10 @@ class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
                     len(base_dataframe),
                 )
 
-            # For remaining rows, fill any NaN values in other metrics with 0.0
-            base_dataframe[metric_columns] = base_dataframe[metric_columns].fillna(0.0)
+            # For remaining rows, fill any NaN values in other metrics with 0.0.
+            # metrics in _SPARSE_METRIC_COLUMNS are left as None, as 0.0 would be a false reading
+            fill_columns = [column for column in metric_columns if column not in _SPARSE_METRIC_COLUMNS]
+            base_dataframe[fill_columns] = base_dataframe[fill_columns].fillna(0.0)
 
             base_dataframe.reset_index(drop=True, inplace=True)
 
@@ -365,6 +374,7 @@ class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
 
         for _, row in df.iterrows():
             row_dict = cast(dict[str, Union[float, int]], row.to_dict())
+            res_kib = row_dict.get("res_kib")
             point: TimeSeriesDataPoint = {
                 "timestamp_sec": float(row_dict.get("timestamp_sec", 0.0)),
                 "iops": float(row_dict.get("iops", 0.0)),
@@ -375,6 +385,8 @@ class FIOTimeSeriesParser:  # pylint: disable=too-many-instance-attributes
                 "p95_latency_ms": float(row_dict.get("p95_latency_ms", 0.0)),
                 "p99_latency_ms": float(row_dict.get("p99_latency_ms", 0.0)),
                 "num_samples": int(row_dict.get("num_samples", 1)),
+                # res_kib is sparse: missing when there is no top data, NaN where top took no sample. Both become None
+                "res_kib": None if res_kib is None or pd.isna(res_kib) else float(res_kib),
             }
             timeseries.append(point)
 

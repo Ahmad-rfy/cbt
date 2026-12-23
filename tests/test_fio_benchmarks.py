@@ -15,8 +15,11 @@ from unittest.mock import Mock, patch
 import pandas as pd
 import pytest
 
+from post_processing.parsers.timestamp_aligner import TimestampAligner
 from post_processing.post_processing_types import TimeSeriesFormatType
 from post_processing.run_results.benchmarks.fio import FIO
+
+_JOB_START_MS = 1797501600400  # 2026-12-17 10:00:00.400 UTC
 
 # The shape of a single read/write section in fio's JSON output, as taken by the metric extraction helpers
 _JobData = dict[str, Union[int, float, dict[str, Union[int, float]]]]
@@ -957,6 +960,231 @@ class TestFIOGetTimeseriesData:
             assert parser_init_call[1]["p99_latency_df"] is None
 
             assert result == mock_formatted_output
+
+    def test_get_timeseries_data_includes_aligned_top_memory(self) -> None:
+        """Verify that top memory snapshots are aligned to the FIO window and included in the output."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            test_file = root / "output.0"
+
+            # Create FIO log files
+            (root / "output.0_iops.1.log").write_text("1000, 10, 1, 4096\n")
+            (root / "output.0_clat.1.log").write_text("1000, 5000000, 1, 4096\n")
+            (root / "output.0_bw.1.log").write_text("1000, 100, 1, 4096\n")
+
+            # Create top/ snapshot directory alongside output
+            top_dir = root / "top"
+            top_dir.mkdir()
+            top_content = (
+                "top - 10:00:02 up 1 day\n"
+                "  PID USER PR NI VIRT RES SHR S %CPU %MEM TIME+ COMMAND\n"
+                " 1234 ceph 20  0 1.0g 100m 10m S 10.0  0.5 0:10 crimson-osd\n"
+            )
+            (top_dir / "1234.top").write_text(top_content)
+
+            test_data = {
+                "global options": {
+                    "bs": "4K",
+                    "rw": "randwrite",
+                    "iodepth": "4",
+                    "numjobs": "1",
+                    "runtime": "60",
+                    "log_avg_msec": "1000",
+                },
+                "jobs": [
+                    {
+                        "job_start": _JOB_START_MS,
+                        "read": {
+                            "io_bytes": 0,
+                            "bw_bytes": 0,
+                            "iops": 0.0,
+                            "total_ios": 0,
+                            "clat_ns": {"mean": 0.0, "stddev": 0.0},
+                        },
+                        "write": {
+                            "io_bytes": 1000,
+                            "bw_bytes": 100,
+                            "iops": 10.0,
+                            "total_ios": 50,
+                            "clat_ns": {"mean": 5000.0, "stddev": 500.0},
+                        },
+                    }
+                ],
+            }
+            test_file.write_text(json.dumps(test_data))
+
+            fio = FIO(test_file)
+            result = fio.get_timeseries_data()
+
+            assert result is not None
+            assert len(result["timeseries"]) > 0
+            assert result["timeseries"][0]["timestamp_sec"] == 1.0
+            assert result["timeseries"][0]["res_kib"] == 102400.0
+
+
+class TestFIOAlignTopResource:
+    """Unit tests for FIO._align_top_resource."""
+
+    def test_align_top_resource_buckets_res_kib_to_common_time_windows(self) -> None:
+        """Verify that top resident memory (RES) snapshots are aligned and summed into discrete time windows."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            json_file = root / "json_output.0"
+            top_dir = root / "top"
+            top_dir.mkdir()
+
+            fio_data = {
+                "global options": {
+                    "bs": "4K",
+                    "rw": "randread",
+                    "iodepth": "4",
+                    "numjobs": "1",
+                    "runtime": "60",
+                },
+                "jobs": [{"job_start": _JOB_START_MS}],
+            }
+            json_file.write_text(json.dumps(fio_data))
+
+            # Snapshots at 10:00:02 (100m RES -> 102400 KiB) and 10:00:05 (200m RES -> 204800 KiB)
+            top_content = (
+                "top - 10:00:02 up 1 day\n"
+                "  PID USER PR NI VIRT RES SHR S %CPU %MEM TIME+ COMMAND\n"
+                " 1234 ceph 20  0 1.0g 100m 10m S 10.0  0.5 0:10 crimson-osd\n\n"
+                "top - 10:00:05 up 1 day\n"
+                "  PID USER PR NI VIRT RES SHR S %CPU %MEM TIME+ COMMAND\n"
+                " 1234 ceph 20  0 1.0g 200m 10m S 15.0  1.0 0:15 crimson-osd\n"
+            )
+            (top_dir / "1234.top").write_text(top_content)
+
+            fio = FIO(json_file)
+            aligner = TimestampAligner(window_size_ms=1000)
+
+            df = fio._align_top_resource(aligner)
+
+            assert df is not None
+            assert list(df.columns) == ["timestamp_sec", "res_kib", "num_samples"]
+            assert df["timestamp_sec"].tolist() == [1.0, 4.0]
+            assert df["res_kib"].tolist() == [102400.0, 204800.0]
+
+    def test_align_top_resource_missing_top_dir_returns_none(self) -> None:
+        """Verify that _align_top_resource returns None without raising errors when the top/ directory is absent."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            json_file = Path(tmpdir) / "json_output.0"
+            fio_data = {
+                "global options": {"bs": "4K", "rw": "randread", "iodepth": "4", "numjobs": "1", "runtime": "60"},
+                "jobs": [{"job_start": _JOB_START_MS}],
+            }
+            json_file.write_text(json.dumps(fio_data))
+
+            fio = FIO(json_file)
+            aligner = TimestampAligner(window_size_ms=1000)
+
+            assert fio._align_top_resource(aligner) is None
+
+    def test_align_top_resource_empty_top_dir_returns_none(self) -> None:
+        """Verify that _align_top_resource returns None when the top/ directory exists but contains no snapshot files."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            json_file = root / "json_output.0"
+            (root / "top").mkdir()
+            fio_data = {
+                "global options": {"bs": "4K", "rw": "randread", "iodepth": "4", "numjobs": "1", "runtime": "60"},
+                "jobs": [{"job_start": _JOB_START_MS}],
+            }
+            json_file.write_text(json.dumps(fio_data))
+
+            fio = FIO(json_file)
+            aligner = TimestampAligner(window_size_ms=1000)
+
+            assert fio._align_top_resource(aligner) is None
+
+    def test_align_top_resource_missing_job_start_returns_none(self) -> None:
+        """Verify that _align_top_resource catches ValueError and returns None when FIO JSON output lacks a valid job_start timestamp."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            json_file = root / "json_output.0"
+            top_dir = root / "top"
+            top_dir.mkdir()
+            (top_dir / "1234.top").write_text("top - 10:00:02 up 1 day\n")
+
+            # Missing 'job_start' key
+            fio_data = {
+                "global options": {"bs": "4K", "rw": "randread", "iodepth": "4", "numjobs": "1", "runtime": "60"},
+                "jobs": [{}],
+            }
+            json_file.write_text(json.dumps(fio_data))
+
+            fio = FIO(json_file)
+            aligner = TimestampAligner(window_size_ms=1000)
+
+            assert fio._align_top_resource(aligner) is None
+
+    def test_align_top_resource_pre_job_start_snapshots_floored_to_negative_window(self) -> None:
+        """Verify that top snapshots recorded before FIO job start are preserved and floored into negative time window buckets."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            json_file = root / "json_output.0"
+            top_dir = root / "top"
+            top_dir.mkdir()
+
+            fio_data = {
+                "global options": {"bs": "4K", "rw": "randread", "iodepth": "4", "numjobs": "1", "runtime": "60"},
+                "jobs": [{"job_start": _JOB_START_MS}],
+            }
+            json_file.write_text(json.dumps(fio_data))
+            top_content = (
+                "top - 09:59:59 up 1 day\n"
+                "  PID USER PR NI VIRT RES SHR S %CPU %MEM TIME+ COMMAND\n"
+                " 1234 ceph 20  0 1.0g 100m 10m S 10.0 0.5 0:10 crimson-osd\n"
+            )
+            (top_dir / "1234.top").write_text(top_content)
+
+            fio = FIO(json_file)
+            aligner = TimestampAligner(window_size_ms=1000)
+
+            df = fio._align_top_resource(aligner)
+
+            assert df is not None
+            # 35999 - 36000.4 = -1.4 -> floor window (-1.4 // 1.0) = -2.0
+            assert df["timestamp_sec"].tolist() == [-2.0]
+
+    def test_align_top_resource_averages_samples_in_the_same_window(self) -> None:
+        """Verify that several top snapshots in one time window give their mean RES"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            json_file = root / "json_output.0"
+            top_dir = root / "top"
+            top_dir.mkdir()
+
+            fio_data = {
+                "global options": {"bs": "4K", "rw": "randread", "iodepth": "4", "numjobs": "1", "runtime": "60"},
+                "jobs": [{"job_start": _JOB_START_MS}],
+            }
+            json_file.write_text(json.dumps(fio_data))
+
+            # Snapshots at 1.6s (100m RES -> 102400 KiB) and 4.6s (200m RES -> 204800 KiB) after the FIO start
+            top_content = (
+                "top - 10:00:02 up 1 day\n"
+                "  PID USER PR NI VIRT RES SHR S %CPU %MEM TIME+ COMMAND\n"
+                " 1234 ceph 20  0 1.0g 100m 10m S 10.0  0.5 0:10 crimson-osd\n\n"
+                "top - 10:00:05 up 1 day\n"
+                "  PID USER PR NI VIRT RES SHR S %CPU %MEM TIME+ COMMAND\n"
+                " 1234 ceph 20  0 1.0g 200m 10m S 15.0  1.0 0:15 crimson-osd\n"
+            )
+            (top_dir / "1234.top").write_text(top_content)
+
+            fio = FIO(json_file)
+            # A 5 second window is longer than the gap between the snapshots, so both land in window 0.0
+            aligner = TimestampAligner(window_size_ms=5000)
+
+            df = fio._align_top_resource(aligner)
+
+            assert df is not None
+            assert df["timestamp_sec"].tolist() == [0.0]
+            assert df["num_samples"].tolist() == [2]
+            # Mean of 102400 and 204800. 
+            assert df["res_kib"].tolist() == [153600.0]
+
 
 
 # Made with Bob
