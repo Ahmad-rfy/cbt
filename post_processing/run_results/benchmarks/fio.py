@@ -4,6 +4,7 @@ Process data from an FIO benchmark run
 
 from logging import Logger, getLogger
 from pathlib import Path
+from statistics import median
 from typing import Optional, Union
 
 import pandas as pd
@@ -21,6 +22,7 @@ from post_processing.post_processing_types import (
     IoDetailsType,
     JobsDataType,
     TimeSeriesFormatType,
+    TopTimeSeriesDataPoint,
 )
 from post_processing.run_results.benchmark_result import BenchmarkResult
 from post_processing.run_results.resources.top_resource_over_time import TopResourceOverTime
@@ -467,6 +469,35 @@ class FIO(BenchmarkResult):
 
         return p50_dataframe, p95_dataframe, p99_dataframe
 
+    def _warn_if_top_interval_differs(self, top_points: list[TopTimeSeriesDataPoint]) -> None:
+        """
+        Warn if top sampled at a different interval to FIO's log_avg_msec.
+
+        top does not record its interval, so it is taken as the median gap between consecutive top
+        points. top timestamps only have 1 second resolution. A log_avg_msec below 1000 will therefore
+        always differ from the top interval.
+
+        Args:
+            top_points: The top time series, sorted chronologically. With fewer than two points there is
+                no interval to compare, and nothing is logged
+        """
+        if len(top_points) < 2:
+            return
+
+        timestamps_sec: list[float] = [point["timestamp_sec"] for point in top_points]
+        gaps_sec: list[float] = [later - earlier for earlier, later in zip(timestamps_sec, timestamps_sec[1:])]
+        top_interval_ms: int = round(median(gaps_sec) * 1000)
+        fio_interval_ms: int = self._get_log_avg_msec()
+
+        if top_interval_ms != fio_interval_ms:
+            log.warning(
+                "top interval (%dms) differs from FIO log_avg_msec (%dms) for %s. They should match, "
+                "otherwise some time windows will have no memory reading or will average several",
+                top_interval_ms,
+                fio_interval_ms,
+                self._resource_file_path,
+            )
+
     def _align_top_resource(self, aligner: TimestampAligner) -> Optional[pd.DataFrame]:
         """
         Align top memory metrics (res_kib) to common time windows.
@@ -491,8 +522,13 @@ class FIO(BenchmarkResult):
             top_resource = TopResourceOverTime(self._resource_file_path)
             top_points = top_resource.get_timeseries(job_start_ms=job_start_ms)
             if not top_points:
-                log.debug("No top data points parsed for %s", self._resource_file_path)
+                log.warning(
+                    "No top data points parsed for %s, it will be omitted from the time series",
+                    self._resource_file_path,
+                )
                 return None
+
+            self._warn_if_top_interval_differs(top_points)
 
             top_df = TopResourceOverTime.get_timeseries_dataframe(top_points)
             if top_df.empty:
@@ -503,7 +539,11 @@ class FIO(BenchmarkResult):
             return aligned_res
 
         except (FileNotFoundError, ValueError, OSError) as e:
-            log.warning("Failed to align top resource for %s: %s", self._resource_file_path, e)
+            log.warning(
+                "Failed to align top resource for %s, it will be omitted from the time series: %s",
+                self._resource_file_path,
+                e,
+            )
             return None
 
     def get_timeseries_data(self) -> Optional[TimeSeriesFormatType]:

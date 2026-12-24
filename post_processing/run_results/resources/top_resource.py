@@ -227,6 +227,8 @@ class TopResource(ResourceResult):
         has_rows_in_snapshot: bool = False
         cpu_col: int = -1
         mem_col: int = -1
+        
+        skipped_rows: int = 0
 
         with open(file_path, encoding="utf-8") as f:
             lines = f.readlines()
@@ -285,7 +287,15 @@ class TopResource(ResourceResult):
                 current_mem_samples.append(mem)
                 has_rows_in_snapshot = True
             except ValueError:
+                skipped_rows += 1
                 log.debug("Skipping unparseable line in %s: %s", file_path.name, stripped)
+
+        if skipped_rows:
+            log.warning(
+                "Skipped %d row(s) with an unparseable %%CPU or RES value in %s (see debug log for the rows)",
+                skipped_rows,
+                file_path.name,
+            )
 
         # Commit the final snapshot if the file didn't end with a boundary line
         if has_rows_in_snapshot:

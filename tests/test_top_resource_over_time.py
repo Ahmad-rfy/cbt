@@ -353,6 +353,19 @@ class TestTopResourceOverTimeTimestampConversion:
         with pytest.raises(ValueError, match="Invalid top timestamp"):
             TopResourceOverTime._elapsed_seconds_from_fio_start("", _JOB_START_MS)
 
+    @pytest.mark.parametrize(
+        "timestamp",
+        [
+            pytest.param("14:32", id="too_few_fields"),
+            pytest.param("14:32:01:05", id="too_many_fields"),
+            pytest.param("ab:cd:ef", id="not_numbers"),
+        ],
+    )
+    def test_elapsed_seconds_malformed_timestamp(self, timestamp: str) -> None:
+        """A timestamp that is not HH:MM:SS raises ValueError."""
+        with pytest.raises(ValueError, match="Invalid top timestamp"):
+            TopResourceOverTime._elapsed_seconds_from_fio_start(timestamp, _JOB_START_MS)
+
     def test_snapshot_with_malformed_timestamp_is_skipped(self) -> None:
         """A snapshot whose 'top -' header has no time is skipped; the valid snapshot is unchanged."""
         top_output = """\
@@ -415,6 +428,74 @@ MiB Mem : 376023.2 total, 333174.8 free,  38078.1 used
         assert timeseries == [
             {"timestamp_sec": 0.6, "cpu_percent": 20.0 / _CPU_COUNT, "res_kib": 100 * 1024}
         ], f"Expected only the valid row to contribute, got {timeseries}"
+
+    def test_row_with_unparseable_cpu_is_skipped_without_raising(self) -> None:
+        """A row with a non-numeric CPU is skipped"""
+        # Only the first row is valid: CPU 20.0, RES 100m. The second row has a valid RES but its CPU is N/A.
+        # With cpu_count=4: CPU = 20.0 / 4 = 5.0. RES: 100m = 100 * 1024 = 102400.0 KiB
+        top_output = """\
+top - 14:32:01 up 2 days,  3:10,  0 users,  load average: 6.06, 7.09, 8.13
+Tasks:   2 total,   0 running,   2 sleeping,   0 stopped,   0 zombie
+%Cpu(s): 12.3 us,  4.1 sy,  0.0 ni, 83.2 id,  0.3 wa
+MiB Mem : 376023.2 total, 333174.8 free,  38078.1 used
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 1001 ceph      20   0  1.0g  100m  10m  S  20.0   0.4   0:10.00 reactor-0
+ 1002 ceph      20   0  1.0g  300m  10m  S  N/A    0.2   0:05.00 reactor-1
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            file_path = base / "json_output.0"
+            file_path.touch()
+            _make_top_dir(base, {"12345_osd_top.out": top_output})
+
+            with mock.patch(
+                "post_processing.run_results.resources.top_resource_over_time.os.cpu_count", return_value=_CPU_COUNT
+            ):
+                timeseries = TopResourceOverTime(file_path).get_timeseries(_JOB_START_MS)
+
+        assert timeseries == [
+            {"timestamp_sec": 0.6, "cpu_percent": 20.0 / _CPU_COUNT, "res_kib": 100 * 1024}
+        ], f"Expected only the valid row to contribute, got {timeseries}"
+
+    def test_snapshot_with_only_malformed_rows_gives_no_data_point(self) -> None:
+        """A snapshot whose rows are all malformed is dropped, and the snapshots either side of it are unaffected."""
+        # The middle snapshot (14:32:02) has one row with a bad RES and one with a bad CPU, so it has no valid rows.
+        top_output = """\
+top - 14:32:01 up 2 days,  3:10,  0 users,  load average: 6.06, 7.09, 8.13
+%Cpu(s): 12.3 us,  4.1 sy,  0.0 ni, 83.2 id,  0.3 wa
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 1001 ceph      20   0  1.0g  100m  10m  S  20.0   0.4   0:10.00 reactor-0
+
+top - 14:32:02 up 2 days,  3:10,  0 users,  load average: 6.06, 7.09, 8.13
+%Cpu(s): 12.3 us,  4.1 sy,  0.0 ni, 83.2 id,  0.3 wa
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 1001 ceph      20   0  1.0g  12X   10m  S  20.0   0.4   0:10.00 reactor-0
+ 1002 ceph      20   0  1.0g  300m  10m  S  N/A    0.2   0:05.00 reactor-1
+
+top - 14:32:03 up 2 days,  3:10,  0 users,  load average: 6.06, 7.09, 8.13
+%Cpu(s): 12.3 us,  4.1 sy,  0.0 ni, 83.2 id,  0.3 wa
+
+  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 1001 ceph      20   0  1.0g  200m  10m  S  40.0   0.4   0:10.00 reactor-0
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            file_path = base / "json_output.0"
+            file_path.touch()
+            _make_top_dir(base, {"12345_osd_top.out": top_output})
+
+            with mock.patch(
+                "post_processing.run_results.resources.top_resource_over_time.os.cpu_count", return_value=_CPU_COUNT
+            ):
+                timeseries = TopResourceOverTime(file_path).get_timeseries(_JOB_START_MS)
+
+        assert timeseries == [
+            {"timestamp_sec": 0.6, "cpu_percent": 20.0 / _CPU_COUNT, "res_kib": 100 * 1024},
+            {"timestamp_sec": 2.6, "cpu_percent": 40.0 / _CPU_COUNT, "res_kib": 200 * 1024},
+        ], f"Expected the all-malformed snapshot to give no point, got {timeseries}"
 
 
 # ---------------------------------------------------------------------------

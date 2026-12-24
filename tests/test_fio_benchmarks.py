@@ -1021,6 +1021,67 @@ class TestFIOGetTimeseriesData:
             assert result["timeseries"][0]["timestamp_sec"] == 1.0
             assert result["timeseries"][0]["res_kib"] == 102400.0
 
+    def test_get_timeseries_data_keeps_fio_metrics_when_top_file_is_undecodable(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Verify that an undecodable top file only costs the memory data, and FIO's own metrics are still produced."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            test_file = root / "output.0"
+
+            (root / "output.0_iops.1.log").write_text("1000, 10, 1, 4096\n")
+            (root / "output.0_clat.1.log").write_text("1000, 5000000, 1, 4096\n")
+            (root / "output.0_bw.1.log").write_text("1000, 100, 1, 4096\n")
+
+            # These bytes are not valid UTF-8, so opening the top file as text raises UnicodeDecodeError
+            top_dir = root / "top"
+            top_dir.mkdir()
+            (top_dir / "1234.top").write_bytes(b"top - 10:00:02 up 1 day\n\xff\xfe\x00\x80\n")
+
+            test_data = {
+                "global options": {
+                    "bs": "4K",
+                    "rw": "randwrite",
+                    "iodepth": "4",
+                    "numjobs": "1",
+                    "runtime": "60",
+                    "log_avg_msec": "1000",
+                },
+                "jobs": [
+                    {
+                        "job_start": _JOB_START_MS,
+                        "read": {
+                            "io_bytes": 0,
+                            "bw_bytes": 0,
+                            "iops": 0.0,
+                            "total_ios": 0,
+                            "clat_ns": {"mean": 0.0, "stddev": 0.0},
+                        },
+                        "write": {
+                            "io_bytes": 1000,
+                            "bw_bytes": 100,
+                            "iops": 10.0,
+                            "total_ios": 50,
+                            "clat_ns": {"mean": 5000.0, "stddev": 500.0},
+                        },
+                    }
+                ],
+            }
+            test_file.write_text(json.dumps(test_data))
+
+            fio = FIO(test_file)
+
+            with caplog.at_level("WARNING", logger="cbt.formatter"):
+                result = fio.get_timeseries_data()
+
+            assert result is not None, "an undecodable top file must not discard the FIO time series"
+            assert len(result["timeseries"]) > 0, "FIO's own data points must still be produced"
+            assert result["timeseries"][0]["iops"] > 0, "FIO's own metrics must be unaffected"
+            assert result["timeseries"][0]["res_kib"] is None, "no memory data is available from the bad top file"
+            assert any(
+                "top resource" in record.getMessage() and record.levelname == "WARNING" for record in caplog.records
+            ), "a warning that the top resource could not be used must be logged"
+
 
 class TestFIOAlignTopResource:
     """Unit tests for FIO._align_top_resource."""
@@ -1184,6 +1245,52 @@ class TestFIOAlignTopResource:
             assert df["num_samples"].tolist() == [2]
             # Mean of 102400 and 204800. 
             assert df["res_kib"].tolist() == [153600.0]
+
+    def test_align_top_resource_warns_when_top_interval_differs_from_fio_interval(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Verify that a warning is logged when top and fio sample at different intervals."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            json_file = root / "json_output.0"
+            top_dir = root / "top"
+            top_dir.mkdir()
+
+            fio_data = {
+                "global options": {
+                    "bs": "4K",
+                    "rw": "randread",
+                    "iodepth": "4",
+                    "numjobs": "1",
+                    "runtime": "60",
+                    "log_avg_msec": "1000",
+                },
+                "jobs": [{"job_start": _JOB_START_MS}],
+            }
+            json_file.write_text(json.dumps(fio_data))
+
+            # Snapshots are 2 seconds apart, while FIO logs every 1000ms
+            top_content = (
+                "top - 10:00:02 up 1 day\n"
+                "  PID USER PR NI VIRT RES SHR S %CPU %MEM TIME+ COMMAND\n"
+                " 1234 ceph 20  0 1.0g 100m 10m S 10.0  0.5 0:10 crimson-osd\n\n"
+                "top - 10:00:04 up 1 day\n"
+                "  PID USER PR NI VIRT RES SHR S %CPU %MEM TIME+ COMMAND\n"
+                " 1234 ceph 20  0 1.0g 200m 10m S 15.0  1.0 0:15 crimson-osd\n"
+            )
+            (top_dir / "1234.top").write_text(top_content)
+
+            fio = FIO(json_file)
+            aligner = TimestampAligner(window_size_ms=1000)
+
+            with caplog.at_level("WARNING", logger="cbt.formatter"):
+                fio._align_top_resource(aligner)
+
+            assert any(
+                "interval" in record.getMessage() and record.levelname == "WARNING" for record in caplog.records
+            ), "a warning about the top and fio intervals differing must be logged"
+
+
 
 
 
