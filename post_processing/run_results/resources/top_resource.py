@@ -42,7 +42,11 @@ Aggregation steps (Irix mode):
 4. **Divide by** ``os.cpu_count()`` to normalise to the range 0-100 %
    (100 % = all cores on the host fully busy).
 
-Memory: ``RES`` (resident set size)  is converted to KiB and averaged across all threads, snapshots, and files. It is independent of Irix/Solaris mode
+Memory: ``RES`` (resident set size)  is converted to KiB and averaged across all threads, snapshots, and files.
+It is independent of Irix/Solaris mode
+
+This is a mean RES per thread row, not a total, do not confuse with the ``res_kib`` series from
+``TopResourceOverTime``, which sums per-process RES across the PID files at each timestamp.
 """
 
 import os
@@ -71,7 +75,8 @@ class TopResource(ResourceResult):
     CPU is normalised to 0-100 % of total system capacity.  See the module
     docstring for the full aggregation algorithm and the Irix mode assumption.
 
-    Memory is converted to KiB and averaged across all threads, snapshots, and files.
+    Memory is converted to KiB and averaged across all threads, snapshots, and files. It is a mean RES per
+    thread row, not a total of the memory used by the monitored processes.
 
     Args:
         file_path: Path to the benchmark output file (e.g., ``json_output.0``)
@@ -199,7 +204,9 @@ class TopResource(ResourceResult):
 
         return snapshot_cpu_totals, all_mem
 
-    def _parse_top_file_snapshots(self, file_path: Path) -> list[TopSnapshot]:
+    def _parse_top_file_snapshots(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+        self, file_path: Path
+    ) -> list[TopSnapshot]:
         """
         Parse a single top batch-mode output file, keeping each snapshot separate.
 
@@ -227,7 +234,7 @@ class TopResource(ResourceResult):
         has_rows_in_snapshot: bool = False
         cpu_col: int = -1
         mem_col: int = -1
-        
+
         skipped_rows: int = 0
 
         with open(file_path, encoding="utf-8") as f:

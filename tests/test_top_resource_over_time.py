@@ -2,6 +2,8 @@
 Unit tests for TopResourceOverTime class
 """
 
+# pylint: disable=protected-access
+
 import json
 import tempfile
 from pathlib import Path
@@ -231,6 +233,8 @@ class TestTopResourceOverTimeContent:
 
 
 class TestTopResourceOverTimeMultiFileHandling:
+    """Test aggregation across multiple PID files in top/ directory."""
+
     def test_multiple_files_aggregate_res_correctly(self) -> None:
         """RES values from multiple PID files at the same timestamp are summed"""
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -3,6 +3,7 @@ Unit tests for the time-series parser module.
 """
 
 # pyright: strict, reportPrivateUsage=false
+# pylint: disable=protected-access
 
 import unittest
 

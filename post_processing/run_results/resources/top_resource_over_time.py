@@ -27,8 +27,13 @@ class TopResourceOverTime(TopResource):
         - Across files: sum per-file snapshot values
 
     Memory Aggregation:
-        - Per snapshot: average RES across all threads
-        - Across files: sum per-file averages
+        - Per snapshot: average RES across all thread rows of that PID file. With top's default ``-H``
+          every thread row repeats its process's RES, so this approximates that one process's RES
+        - Across files: sum the per-file values at the same timestamp. This is the combined RES of the
+          monitored PIDs. Shared pages are counted once per process, so it is not total system memory
+
+    This differs from TopResource, whose memory is a single average RES per thread over all threads,
+    snapshots and files. The two are not comparable.
     """
 
     @staticmethod
@@ -111,26 +116,27 @@ class TopResourceOverTime(TopResource):
                 snapshot.timestamp, job_start_ms, day_offset=day_offset
             )
 
-            cpu_val: float = sum(snapshot.cpu_samples) / cpu_count  # Normalise %CPU to system capacity
-            res_val: float = (
+            file_cpu_percent: float = sum(snapshot.cpu_samples) / cpu_count  # Normalise %CPU to system capacity
+            file_mean_res_kib: float = (
                 sum(snapshot.mem_samples) / len(snapshot.mem_samples) if snapshot.mem_samples else 0.0
             )
 
             if timestamp_sec not in points:
                 points[timestamp_sec] = {
                     "timestamp_sec": timestamp_sec,
-                    "cpu_percent": cpu_val,
-                    "res_kib": res_val,
+                    "cpu_percent": file_cpu_percent,
+                    "res_kib": file_mean_res_kib,
                 }
             else:
-                points[timestamp_sec]["cpu_percent"] += cpu_val
-                points[timestamp_sec]["res_kib"] += res_val
+                points[timestamp_sec]["cpu_percent"] += file_cpu_percent
+                points[timestamp_sec]["res_kib"] += file_mean_res_kib
 
     def get_timeseries(self, job_start_ms: int) -> list[TopTimeSeriesDataPoint]:
         """Aggregate per-timestamp CPU and memory across all monitored PID files.
 
         Parse all files in the top/ directory and produces one data point per unique timestamp
-        When multiple PID files have snapshots at the same timestamp, CPU and memory values are summed
+        When multiple PID files have snapshots at the same timestamp, CPU and memory values are summed.
+        The summed memory is the combined RES of the monitored PIDs (do not confuse with total system memory)
 
         Each top timestamp is converted into seconds elapsed from the FIO start. A snapshot whose
         timestamp cannot be converted is skipped with a warning.

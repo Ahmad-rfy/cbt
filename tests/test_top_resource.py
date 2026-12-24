@@ -3,6 +3,7 @@ Unit tests for TopResource class.
 """
 
 # pyright: strict, reportPrivateUsage=false
+# pylint: disable=protected-access,too-few-public-methods
 
 import tempfile
 from pathlib import Path
@@ -614,7 +615,9 @@ class TestTopResourceSnapshotTimestamps:
             _make_top_dir(base, {"12345_osd_top.out": SINGLE_PID_TWO_SNAPSHOTS})
 
             resource = TopResource(file_path)
-            snapshots = resource._parse_top_file_snapshots(base / "top" / "12345_osd_top.out")  # pylint: disable=protected-access
+            snapshots = resource._parse_top_file_snapshots(
+                base / "top" / "12345_osd_top.out"
+            )  # pylint: disable=protected-access
 
             assert [snapshot.timestamp for snapshot in snapshots] == [
                 "14:32:01",
@@ -630,7 +633,9 @@ class TestTopResourceSnapshotTimestamps:
             _make_top_dir(base, {"1001_osd_top.out": MULTI_THREAD_TWO_SNAPSHOTS})
 
             resource = TopResource(file_path)
-            snapshots = resource._parse_top_file_snapshots(base / "top" / "1001_osd_top.out")  # pylint: disable=protected-access
+            snapshots = resource._parse_top_file_snapshots(
+                base / "top" / "1001_osd_top.out"
+            )  # pylint: disable=protected-access
 
             assert [snapshot.timestamp for snapshot in snapshots] == ["14:32:01", "14:32:02"]
             assert [snapshot.cpu_samples for snapshot in snapshots] == [

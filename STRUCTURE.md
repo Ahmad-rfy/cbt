@@ -110,7 +110,7 @@ cbt/
 │       ├── resource_result.py
 │       ├── resource_result_factory.py
 │       ├── benchmarks/fio.py
-│       └── resources/              # collectl_resource, fio_resource, top_resource
+│       └── resources/              # collectl_resource, fio_resource, top_resource, top_resource_over_time
 │
 ├── tests/                          # pytest suite — mirrors src layout
 │   ├── test_bm_<name>.py           # benchmark unit tests (one per benchmark)

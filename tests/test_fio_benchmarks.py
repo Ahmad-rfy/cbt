@@ -4,6 +4,8 @@ Comprehensive tests for post_processing/run_results/benchmarks/fio.py
 Tests cover error handling, edge cases, and time-series data processing.
 """
 
+# pylint: disable=protected-access
+
 import json
 import logging
 import shutil
@@ -1243,7 +1245,7 @@ class TestFIOAlignTopResource:
             assert df is not None
             assert df["timestamp_sec"].tolist() == [0.0]
             assert df["num_samples"].tolist() == [2]
-            # Mean of 102400 and 204800. 
+            # Mean of 102400 and 204800.
             assert df["res_kib"].tolist() == [153600.0]
 
     def test_align_top_resource_warns_when_top_interval_differs_from_fio_interval(
@@ -1289,9 +1291,6 @@ class TestFIOAlignTopResource:
             assert any(
                 "interval" in record.getMessage() and record.levelname == "WARNING" for record in caplog.records
             ), "a warning about the top and fio intervals differing must be logged"
-
-
-
 
 
 # Made with Bob

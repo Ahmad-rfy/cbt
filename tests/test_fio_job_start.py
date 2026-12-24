@@ -2,6 +2,8 @@
 Unit tests for FIO._get_job_start_ms in post_processing/run_results/benchmarks/fio.py
 """
 
+# pylint: disable=protected-access
+
 import json
 import tempfile
 from pathlib import Path
@@ -48,7 +50,7 @@ class TestFIOGetJobStart:
                 ],
             }
 
-            with open(test_file, "w") as f:
+            with open(test_file, "w", encoding="utf-8") as f:
                 json.dump(test_data, f)
 
             fio = FIO(test_file)
@@ -122,7 +124,7 @@ class TestFIOGetJobStart:
                 ],
             }
 
-            with open(test_file, "w") as f:
+            with open(test_file, "w", encoding="utf-8") as f:
                 json.dump(test_data, f)
 
             fio = FIO(test_file)
@@ -161,7 +163,7 @@ class TestFIOGetJobStart:
                 ],
             }
 
-            with open(test_file, "w") as f:
+            with open(test_file, "w", encoding="utf-8") as f:
                 json.dump(test_data, f)
 
             fio = FIO(test_file)
@@ -203,7 +205,7 @@ class TestFIOGetJobStart:
                 ],
             }
 
-            with open(test_file, "w") as f:
+            with open(test_file, "w", encoding="utf-8") as f:
                 json.dump(test_data, f)
 
             fio = FIO(test_file)
